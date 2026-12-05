@@ -335,22 +335,27 @@ def resolve_package_root(explicit: str | None) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="don't install")
-    parser.add_argument("pkgs", nargs="*", help="package directory names")
     parser.add_argument("--root", default=None,
                         help="mgarepo/ directory to scan (defaults to discovery)")
     parser.add_argument("--batch", type=int, default=20,
                         help="install every N unresolved deps (default: 20)")
+    parser.add_argument("--chunk", type=int, default=0,
+                        help="install all unresolved deps across packages in chunks of N (0=per-package)")
+    parser.add_argument("pkgs", nargs="*", help="package directory names")
     args = parser.parse_args()
 
     start = resolve_package_root(args.root)
     pkgs = discover_packages(start, args.pkgs)
     print(f"Discovered {len(pkgs)} package(s) under: {start}")
 
-    for name in pkgs:
+    # Helper: process a single package, return its unresolved deps (or None if skip)
+    def process_one(name: str) -> list[str] | None:
         path = os.path.join(start, name)
         spec = next(iter(glob(os.path.join(path, "SPECS", "*.spec"))))
         explicit = parse_explicit(spec)
 
+        # Step 1: read explicit BuildRequires from the spec.
+        # Step 2: run bm -r to trigger %generate_buildrequires.
         proc = subprocess.run(
             ["bm", "-r", "--move-srpm", ".", spec],
             capture_output=True, text=True, cwd=path,
@@ -376,42 +381,93 @@ def main() -> int:
         pkg_entries = explicit + implicit
         if not pkg_entries:
             print(f"  SKIP (no buildrequires): {name}")
-            continue
+            return None
 
-        # Dedupe per-package
+        # Step 3: merge explicit + implicit requirements and dedupe them.
         pkg_entries = dedupe(pkg_entries)
         print(f"  {name}: {len(pkg_entries)} unique buildrequire(s)")
 
-        # Check installability
+        # Step 4: check each requirement against the installed rpm database
+        # with `rpm -q --whatprovides`. Anything not already provided is
+        # collected into `unresolved` for installation. Skip bare "python"
+        # and "python3" as they are not real package names to install via
+        # urpmi (they are interpreter aliases, not providers).
         unresolved = []
         for dep in pkg_entries:
             key = _normalize_implicit(dep)
             if not is_installed(key):
-                unresolved.append(dep)
+                if dep not in ("python", "python3"):
+                    unresolved.append(dep)
 
         if not unresolved:
             print(f"  All deps already satisfied for {name}")
-            continue
+            return []
 
         print(f"  Unresolved for {name}: {len(unresolved)}")
         with open(os.path.join(path, "BR.captured"), "w") as fh:
             fh.write("\n".join(pkg_entries) + "\n")
 
-        if args.dry_run:
-            print(f"  DRY RUN: would install: {' '.join(unresolved)}")
-            continue
+        return unresolved
 
-        # Install in batches of --batch deps
-        total_batches = (len(unresolved) + args.batch - 1) // args.batch
-        for i in range(0, len(unresolved), args.batch):
-            chunk = unresolved[i:i + args.batch]
-            batch = i // args.batch + 1
-            print(f"\n  == Installing batch {batch}/{total_batches} ({len(chunk)} deps) for {name} ==")
-            print(f"    $ sudo urpmi --auto " + " ".join(chunk))
-            res = subprocess.run(["sudo", "urpmi", "--auto", *chunk])
-            if res.returncode != 0:
-                print(f"    batch {batch} exited {res.returncode}; continuing.",
-                      file=sys.stderr)
+    # Mode 1: --chunk N > 0 → group N packages, install combined deps
+    if args.chunk and args.chunk > 0:
+        print(f"Mode: chunked install ({args.chunk} packages per chunk)")
+        all_unresolved: dict[str, list[str]] = {}
+        for i, name in enumerate(pkgs):
+            unresolved = process_one(name)
+            if unresolved is None:
+                continue
+            if unresolved:
+                all_unresolved[name] = unresolved
+            # When we hit a chunk boundary or end, install accumulated deps
+            if (i + 1) % args.chunk == 0 or i == len(pkgs) - 1:
+                if all_unresolved:
+                    # Combine and dedupe across packages
+                    combined = []
+                    for dep_list in all_unresolved.values():
+                        combined.extend(dep_list)
+                    combined = dedupe(combined)
+                    print(f"  Combined unresolved for chunk: {len(combined)} deps")
+                    if args.dry_run:
+                        quoted = [f"'{d}'" if "(" in d or ")" in d else d for d in combined]
+                        print(f"  DRY RUN: would run sudo urpmi --auto " + " ".join(quoted))
+                    else:
+                        total_batches = (len(combined) + args.batch - 1) // args.batch
+                        for j in range(0, len(combined), args.batch):
+                            batch_deps = combined[j:j + args.batch]
+                            batch_num = j // args.batch + 1
+                            quoted = [f"'{c}'" if "(" in c or ")" in c else c for c in batch_deps]
+                            print(f"\n  == Installing batch {batch_num}/{total_batches} ({len(batch_deps)} deps) ==")
+                            print(f"    $ sudo urpmi --auto " + " ".join(quoted))
+                            res = subprocess.run(["sudo", "urpmi", "--auto", *batch_deps])
+                            if res.returncode != 0:
+                                print(f"    batch {batch_num} exited {res.returncode}; continuing.",
+                                      file=sys.stderr)
+                    all_unresolved.clear()
+    else:
+        # Mode 2: --chunk 0 (default) → per-package sequential install
+        print("Mode: per-package sequential install")
+        for name in pkgs:
+            unresolved = process_one(name)
+            if unresolved is None:
+                continue
+            if not unresolved:
+                continue
+            if args.dry_run:
+                quoted = [f"'{d}'" if "(" in d or ")" in d else d for d in unresolved]
+                print(f"  DRY RUN: would run sudo urpmi --auto " + " ".join(quoted))
+                continue
+            total_batches = (len(unresolved) + args.batch - 1) // args.batch
+            for i in range(0, len(unresolved), args.batch):
+                chunk = unresolved[i:i + args.batch]
+                batch = i // args.batch + 1
+                print(f"\n  == Installing batch {batch}/{total_batches} ({len(chunk)} deps) for {name} ==")
+                quoted = [f"'{c}'" if "(" in c or ")" in c else c for c in chunk]
+                print(f"    $ sudo urpmi --auto " + " ".join(quoted))
+                res = subprocess.run(["sudo", "urpmi", "--auto", *chunk])
+                if res.returncode != 0:
+                    print(f"    batch {batch} exited {res.returncode}; continuing.",
+                          file=sys.stderr)
 
     print("\nDone.")
     return 0
