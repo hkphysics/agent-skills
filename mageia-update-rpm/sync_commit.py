@@ -42,12 +42,14 @@ def _get_spec_version(spec_path):
 
 
 def _has_built_rpms(pkg_dir):
-    """Check if package has successfully built RPMs in RPMS/ and SRPMS/."""
+    """Check if package has successfully built RPMs."""
     rpms_dir = Path(pkg_dir) / "RPMS"
     srpms_dir = Path(pkg_dir) / "SRPMS"
     has_rpms = any(rpms_dir.rglob("*.rpm")) if rpms_dir.exists() else False
     has_srpms = any(srpms_dir.rglob("*.rpm")) if srpms_dir.exists() else False
-    return has_rpms and has_srpms
+    # Accept if there are binary RPMs in RPMS/, regardless of SRPMS status
+    # (source RPMs can be added later)
+    return has_rpms
 
 
 def _get_spec_path(pkg_dir):
@@ -126,20 +128,48 @@ def _is_already_submitted(pkg_name):
         return None
 
 
+def _is_locally_submitted(pkg_dir, mgarepo_root):
+    """Check if package has been submitted locally (in submitted/ directory).
+    Returns True if the package directory exists in mgarepo_root/submitted/.
+    """
+    submitted_dir = Path(mgarepo_root) / "submitted"
+    if not submitted_dir.exists():
+        return False
+
+    # Check if exact package directory name exists in submitted
+    pkg_name = Path(pkg_dir).name
+    exact_path = submitted_dir / pkg_name
+    if exact_path.exists():
+        return True
+
+    # Check for renamed versions (with counter suffix like -1, -2)
+    if submitted_dir.is_dir():
+        for item in submitted_dir.iterdir():
+            if item.is_dir() and item.name.startswith(Path(pkg_dir).name + "-"):
+                # Extract the counter suffix
+                suffix = item.name[len(Path(pkg_dir).name):]
+                if suffix.lstrip("-").isdigit():
+                    return True
+
+    return False
+
+
 def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root):
     """Ask the user whether to run mgarepo submit. Returns the result dict."""
     # Check if package is already available on pkgsubmit.mageia.org
     already = _is_already_submitted(pkg_name)
     if already is True:
         print(f"  {pkg_name} {version}-{release} already appears submitted on pkgsubmit.mageia.org — skipping submit.")
+        moved = _move_to_submitted(pkg_dir, mgarepo_root)
         return {
             "package": pkg_name,
-            "status": "submitted",
+            "status": "already_submitted",
             "version": version,
             "release": release,
             "commit_message": commit_msg,
             "submitted": True,
             "already_submitted": True,
+            "moved": moved,
         }
     elif already is None:
         print(f"  Could not check pkgsubmit.mageia.org (network error) — proceeding to prompt.")
@@ -156,23 +186,7 @@ def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
             return {"package": pkg_name, "status": "error", "error": out, "version": version, "release": release, "commit_message": commit_msg}
         print(f"  mgarepo submit: OK")
         submitted = True
-        # Create submitted directory if it doesn't exist
-        submitted_dir = Path(mgarepo_root) / "submitted"
-        submitted_dir.mkdir(exist_ok=True)
-
-        # Move the package directory to submitted_dir
-        try:
-            new_path = submitted_dir / pkg_dir.name
-            if new_path.exists():
-                # Handle name conflict - maybe append a number?
-                counter = 1
-                while (submitted_dir / f"{pkg_dir.name}-{counter}").exists():
-                    counter += 1
-                new_path = submitted_dir / f"{pkg_dir.name}-{counter}"
-            pkg_dir.rename(new_path)
-            print(f"  Moved {pkg_dir} to {new_path}", file=sys.stderr)
-        except Exception as e:
-            print(f"  Warning: could not move package to submitted directory: {e}", file=sys.stderr)
+        _move_to_submitted(pkg_dir, mgarepo_root)
 
     elif submit_response in ('q', 'quit'):
         return {"package": pkg_name, "status": "quit"}
@@ -185,6 +199,80 @@ def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
         "commit_message": commit_msg,
         "submitted": submitted
     }
+
+def _offer_submit_after_commit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root):
+    """Always offer submission after a commit, without checking pkgsubmit.mageia.org.
+
+    This is used after mgarepo commit succeeds, so the package should always
+    be offered for submission regardless of its status on pkgsubmit.mageia.org.
+    """
+    try:
+        submit_response = input(f"\nRun mgarepo submit for {pkg_name} {version}-{release} now? [y/N/q]: ").strip().lower()
+    except EOFError:
+        submit_response = 'n'
+
+    submitted = False
+    if submit_response in ('y', 'yes'):
+        ok, out = _mgarepo_submit(pkg_dir)
+        if not ok:
+            return {"package": pkg_name, "status": "error", "error": out, "version": version, "release": release, "commit_message": commit_msg}
+        print(f"  mgarepo submit: OK")
+        submitted = True
+        _move_to_submitted(pkg_dir, mgarepo_root)
+
+    elif submit_response in ('q', 'quit'):
+        return {"package": pkg_name, "status": "quit"}
+
+    return {
+        "package": pkg_name,
+        "status": "submitted" if submitted else "committed",
+        "version": version,
+        "release": release,
+        "commit_message": commit_msg,
+        "submitted": submitted
+    }
+
+
+def _move_to_submitted(pkg_dir, mgarepo_root):
+    """Offer to move the package directory into the submitted/ directory.
+
+    Prompts the user before moving. Returns True if moved (or already present),
+    False otherwise (skipped by user or error).
+    """
+    submitted_dir = Path(mgarepo_root) / "submitted"
+    pkg_dir = Path(pkg_dir)
+    pkg_name = pkg_dir.name
+
+    # Already inside submitted/ — nothing to do
+    if pkg_dir.resolve().parent == submitted_dir.resolve():
+        print(f"  {pkg_name} is already in {submitted_dir}")
+        return True
+
+    try:
+        move_response = input(
+            f"\nMove {pkg_name} into {submitted_dir}/ ? [Y/n]: "
+        ).strip().lower()
+    except EOFError:
+        move_response = 'n'
+
+    if move_response not in ('', 'y', 'yes'):
+        print(f"  Not moving {pkg_name}.")
+        return False
+
+    try:
+        submitted_dir.mkdir(parents=True, exist_ok=True)
+        new_path = submitted_dir / pkg_name
+        if new_path.exists():
+            counter = 1
+            while (submitted_dir / f"{pkg_name}-{counter}").exists():
+                counter += 1
+            new_path = submitted_dir / f"{pkg_name}-{counter}"
+        pkg_dir.rename(new_path)
+        print(f"  Moved {new_path.parent.name}/{new_path.name}", file=sys.stderr)
+        return True
+    except Exception as e:
+        print(f"  Warning: could not move package to submitted directory: {e}", file=sys.stderr)
+        return False
 
 
 def _is_debug_package(rpm_path):
@@ -225,41 +313,6 @@ def process_package(pkg_name, mgarepo_root):
         return {"package": pkg_name, "status": "error", "error": f"No spec file found in {pkg_dir}/SPECS/"}
 
     version, release = _get_spec_version(spec_path)
-
-    # Check if package is already submitted on pkgsubmit.mageia.org
-    already = _is_already_submitted(pkg_name)
-    if already is True:
-        print(f"  {pkg_name} {version}-{release} already appears submitted on pkgsubmit.mageia.org.")
-        try:
-            move_resp = input(f"Move {pkg_name} to submitted directory? [y/N]: ").strip().lower()
-        except EOFError:
-            move_resp = 'n'
-        moved = False
-        if move_resp in ('y', 'yes'):
-            submitted_dir = Path(mgarepo_root) / "submitted"
-            submitted_dir.mkdir(exist_ok=True)
-            new_path = submitted_dir / pkg_dir.name
-            if new_path.exists():
-                counter = 1
-                while (submitted_dir / f"{pkg_dir.name}-{counter}").exists():
-                    counter += 1
-                new_path = submitted_dir / f"{pkg_dir.name}-{counter}"
-            try:
-                pkg_dir.rename(new_path)
-                print(f"  Moved {pkg_dir} to {new_path}")
-                moved = True
-            except Exception as e:
-                print(f"  Warning: could not move package to submitted directory: {e}", file=sys.stderr)
-        # Skip further processing
-        return {
-            "package": pkg_name,
-            "status": "already_submitted",
-            "version": version,
-            "release": release,
-            "moved": moved
-        }
-    elif already is None:
-        print(f"  Could not check pkgsubmit.mageia.org (network error) — proceeding.")
 
     if not _has_built_rpms(pkg_dir):
         return {
@@ -341,7 +394,7 @@ def process_package(pkg_name, mgarepo_root):
                 return {"package": pkg_name, "status": "error", "error": out, "version": version, "release": release}
             print(f"  mgarepo ci: OK (message: '{commit_msg}')")
 
-            return _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
+            return _offer_submit_after_commit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
 
         elif response in ('n', 'no', ''):
             return {
