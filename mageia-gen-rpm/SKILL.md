@@ -22,6 +22,18 @@ Build a Mageia-compatible RPM from various sources: local SRPM, URL, or Fedora d
    an SRPM (or spec) for the same version already 
    exists. Reuse it directly and convert it to Mageia instead of
    writing a spec from scratch.
+3. **Search the web for a community RPM/spec.** In addition to the
+   package repositories, search the web for any distro packaging of
+   the package. Prefer a well-maintained, ready-made spec as the base
+   when one exists (adapting `BuildRequires:` and `Requires:` to
+   Mageia libraries), and record where the spec came from so the
+   choice is reproducible. Look at:
+   - The Arch Linux AUR (PKGBUILD) — many distros including Mageia
+     can reuse its build/install steps. Note that AUR PKGBUILDs use
+     `$pkgname`/`$pkgver` macros, not RPM macros, so translate them.
+   - A RPM-based distro's `.spec`: Fedora/OpenSUSE/CentOS/RHEL/Debian,
+     especially any build system that uses CMake/ninja.
+   - Homebrew, Gentoo ebuilds, SUSE/openSUSE, Slackware recipes.
 3. **Generate the latest available version.** Detect the current upstream
    release before writing the spec: check the source's package registry
    (PyPI, crates.io, npm, ...) or the project's releases/API, plus the
@@ -29,11 +41,21 @@ Build a Mageia-compatible RPM from various sources: local SRPM, URL, or Fedora d
    stable version. Record what you checked so the version choice is
    reproducible.
 3. If there is a Fedora or Opensuse SRPM for the package then attempt
-   convert that SRPM to Mageia conventions
-4. If there is no SPEC and the file is a rust crate then
+   convert that SRPM to Mageia conventions.
+4. **Use the Fedora RPM spec (or the best-found community spec) as the base.** Before writing any spec from
+   scratch, obtain the spec that ships in the Fedora package (the
+   Fedora `*.spec` from dist-git, or the `*.spec` extracted from a
+   Fedora `*.src.rpm`). Use that spec as the starting point and adapt
+   it to Mageia conventions — fix build requirements, macros, and
+   package names rather than authoring a new spec. When the tool is
+   invoked with `--fedora`, treat the fetched Fedora dist-git `*.spec`
+   as the base spec. Prefer a binary or source `.rpm` over dist-git when
+   one is available, since the `.rpm` already contains a ready-to-edit
+   `*.spec`.
+5. If there is no SPEC and the file is a rust crate then
    generate the spec file using rust2rpm and if python use pyp2rpm
-5. Use spectool to pull the source files into the SOURCES
-6. Do a test build with bm
+6. Use spectool to pull the source files into the SOURCES
+7. Do a test build with bm
 
 ## Build location
 
