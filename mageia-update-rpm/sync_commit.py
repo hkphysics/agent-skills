@@ -160,7 +160,7 @@ def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
     already = _is_already_submitted(pkg_name)
     if already is True:
         print(f"  {pkg_name} {version}-{release} already appears submitted on pkgsubmit.mageia.org — skipping submit.")
-        moved = _move_to_submitted(pkg_dir, mgarepo_root)
+        moved = _move_to_submitted(pkg_dir, mgarepo_root, ask=True)
         return {
             "package": pkg_name,
             "status": "already_submitted",
@@ -186,10 +186,16 @@ def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
             return {"package": pkg_name, "status": "error", "error": out, "version": version, "release": release, "commit_message": commit_msg}
         print(f"  mgarepo submit: OK")
         submitted = True
-        _move_to_submitted(pkg_dir, mgarepo_root)
+        # Automatically move to submitted/ after a successful submit
+        _move_to_submitted(pkg_dir, mgarepo_root, ask=False)
 
     elif submit_response in ('q', 'quit'):
         return {"package": pkg_name, "status": "quit"}
+
+    # If the user skipped submit, ask whether to move to submitted/
+    moved = False
+    if not submitted:
+        moved = _move_to_submitted(pkg_dir, mgarepo_root, ask=True)
 
     return {
         "package": pkg_name,
@@ -197,7 +203,8 @@ def _offer_submit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root)
         "version": version,
         "release": release,
         "commit_message": commit_msg,
-        "submitted": submitted
+        "submitted": submitted,
+        "moved": moved,
     }
 
 def _offer_submit_after_commit(pkg_dir, pkg_name, version, release, commit_msg, mgarepo_root):
@@ -218,10 +225,16 @@ def _offer_submit_after_commit(pkg_dir, pkg_name, version, release, commit_msg, 
             return {"package": pkg_name, "status": "error", "error": out, "version": version, "release": release, "commit_message": commit_msg}
         print(f"  mgarepo submit: OK")
         submitted = True
-        _move_to_submitted(pkg_dir, mgarepo_root)
+        # Automatically move to submitted/ after a successful submit
+        _move_to_submitted(pkg_dir, mgarepo_root, ask=False)
 
     elif submit_response in ('q', 'quit'):
         return {"package": pkg_name, "status": "quit"}
+
+    # If the user skipped submit, ask whether to move to submitted/
+    moved = False
+    if not submitted:
+        moved = _move_to_submitted(pkg_dir, mgarepo_root, ask=True)
 
     return {
         "package": pkg_name,
@@ -229,15 +242,17 @@ def _offer_submit_after_commit(pkg_dir, pkg_name, version, release, commit_msg, 
         "version": version,
         "release": release,
         "commit_message": commit_msg,
-        "submitted": submitted
+        "submitted": submitted,
+        "moved": moved,
     }
 
 
-def _move_to_submitted(pkg_dir, mgarepo_root):
-    """Offer to move the package directory into the submitted/ directory.
+def _move_to_submitted(pkg_dir, mgarepo_root, ask=True):
+    """Move the package directory into the submitted/ directory.
 
-    Prompts the user before moving. Returns True if moved (or already present),
-    False otherwise (skipped by user or error).
+    When ask is True, prompts the user before moving. When ask is False, moves
+    automatically (used after a successful submit). Returns True if moved (or
+    already present), False otherwise (skipped by user or error).
     """
     submitted_dir = Path(mgarepo_root) / "submitted"
     pkg_dir = Path(pkg_dir)
@@ -248,16 +263,17 @@ def _move_to_submitted(pkg_dir, mgarepo_root):
         print(f"  {pkg_name} is already in {submitted_dir}")
         return True
 
-    try:
-        move_response = input(
-            f"\nMove {pkg_name} into {submitted_dir}/ ? [Y/n]: "
-        ).strip().lower()
-    except EOFError:
-        move_response = 'n'
+    if ask:
+        try:
+            move_response = input(
+                f"\nMove {pkg_name} into {submitted_dir}/ ? [Y/n]: "
+            ).strip().lower()
+        except EOFError:
+            move_response = 'n'
 
-    if move_response not in ('', 'y', 'yes'):
-        print(f"  Not moving {pkg_name}.")
-        return False
+        if move_response not in ('', 'y', 'yes'):
+            print(f"  Not moving {pkg_name}.")
+            return False
 
     try:
         submitted_dir.mkdir(parents=True, exist_ok=True)
