@@ -336,3 +336,194 @@ The build failure taxonomy maps directly to the four package categories defined 
 - Batch build fails → collect missing deps for remaining packages before asking user
 - Never block batch on a single package; record failure type and move on
 - After fix, re-run `bm` full build (not just prep) and read log
+
+## Error Resolution Protocol for Batch Processing
+
+When processing multiple packages in the `./mgarepo` directory (or any mgarepo tree), follow this protocol:
+
+### Skip Immediately (No Edit Attempts)
+- **Only error is missing build dependencies** (`BuildRequires` missing in log)
+- **Source URL 404/unavailable** (upstream version not found)
+- **Package not in Mageia repository** (checkout fails)
+
+### Attempt Fix (Max 3 Edit Attempts per Package)
+For these error types, modify the spec and retry, up to 3 attempts:
+
+| Attempt | Error Type | Fix Action |
+|---|---|---|
+| 1-3 | Patch fails to apply | Refresh patch with `diff -u` against new sources; update context lines |
+| 1-3 | Unpack directory mismatch | Fix `%setup -n` with correct extracted directory name |
+| 1-3 | Compile/build errors | Create new patch for source fix OR modify build flags in `%build` |
+| 1-3 | Missing/untracked files | Update `%files` section with macro-based paths |
+| 1-3 | CMake dependency probes missing | Add `BuildRequires: pkgconfig(...)` or `cmake(...)` lines |
+| 1-3 | Fedora patches needed | Download from Fedora dist-git, add `Patch:` and `%patch` macros |
+
+### Processing Algorithm
+```bash
+for each package in ./mgarepo/*/:
+    cd ./mgarepo/<package>
+    attempt = 0
+    while attempt < 3:
+        run: bm -p SPECS/<package>.spec
+        read: SPECS/log.<package>
+        
+        if only error is "BuildRequires missing":
+            record: SKIPPED (build deps)
+            break  # skip to next package
+        
+        if error is "source 404" or "checkout failed":
+            record: SKIPPED (source unavailable)
+            break
+        
+        if error in [patch, unpack, compile, files, cmake]:
+            attempt += 1
+            apply fix per table above
+            continue
+        
+        if build succeeds (RPMS/ produced):
+            record: BUILT
+            break
+    
+    if attempt >= 3 and not built:
+        record: FAILED after 3 attempts
+```
+
+### Common Fix Commands
+
+#### Refresh a Patch
+```bash
+cd ./mgarepo/<package>
+bm -r SPECS/<package>.spec  # unpack
+cd BUILD/<package>-<version>
+# Edit file to fix issue
+diff -u file.c.orig file.c > ../../SOURCES/PatchXX-fix.patch
+# Add to spec: PatchXX: PatchXX-fix.patch
+# Add to %prep: %patchXX -p1
+```
+
+#### Fix Unpack Directory
+```spec
+# If source extracts to 'project-1.2.3' but %setup expects 'project'
+%setup -n %{name}-%{version}   # or correct directory name
+```
+
+#### Add Missing BuildRequires
+```spec
+# For pkg-config deps
+BuildRequires: pkgconfig(foo)
+# For CMake deps
+BuildRequires: cmake(Foo)
+# Verify with: urpmq --what-provides pkgconfig(foo)
+```
+
+#### Fix %files Section
+```spec
+# Use macros
+%{_libdir}/%{name}.so.*
+%{_datadir}/%{name}/
+# Never list .debug files or bare directories
+```
+
+### Outcome Recording
+Record each package result as:
+- ✅ **Built** - RPMs produced successfully
+- ⏭️ **Skipped (deps)** - Only missing build dependencies
+- 🔗 **Skipped (source)** - Source unavailable/404
+- 🔧 **Fixed (N attempts)** - Built after N spec edits
+- 💥 **Failed (3 attempts)** - Could not resolve after 3 edits
+
+## Error Resolution Guide for mageia-update-rpm
+
+When processing packages in the `./mgarepo` directory, follow this error resolution protocol:
+
+### Error Classification and Response
+
+| Error Category | Detection | Response |
+|---|---|---|
+| **Missing Build Dependencies** | `BuildRequires: ... is missing` in `SPECS/log.<package>` | **SKIP** - Do not attempt to fix. Move to next package. |
+| **Source Download Failure (404)** | `Failed to download`, 0-byte tarball | **SKIP** - Note upstream availability issue. |
+| **Patch Application Failure** | `1 out of 1 hunk FAILED`, `.rej` files | **ATTEMPT FIX** - Refresh patch with `diff -u` against new sources (max 3 attempts). |
+| **Unpack Error** | `cd: <dir>: No such file or directory` | **ATTEMPT FIX** - Fix `%setup -n` or directory name in spec (max 3 attempts). |
+| **Compile/Build Failure** | Compiler errors, linker errors, test failures | **ATTEMPT FIX** - Create patch or modify spec build instructions (max 3 attempts). |
+| **Missing/Untracked Files** | `check-files` finds unpackaged or missing files | **ATTEMPT FIX** - Fix `%files` section (max 3 attempts). |
+| **CMake Dependency Missing** | `find_package`/`pkg_check_modules` probes without `BuildRequires:` | **ATTEMPT FIX** - Add missing `BuildRequires:` (max 3 attempts). |
+
+### Processing Protocol for ./mgarepo Directory
+
+1. **Iterate through each package** in `./mgarepo/` (subdirectories with SPECS/ and SOURCES/)
+
+2. **For each package, attempt build with up to 3 edit attempts**:
+   ```bash
+   cd ./mgarepo/<package>
+   # Attempt 1: Run prep and build
+   bm -p SPECS/<package>.spec
+   # If build dep error only → SKIP to next package
+   # If other error → analyze log, edit spec, retry (attempt 2)
+   # If error persists → edit spec again, retry (attempt 3)
+   # If still fails after 3 attempts → SKIP to next package
+   ```
+
+3. **Skip conditions** (do not count as edit attempts):
+   - Only error is missing build dependencies (`BuildRequires` missing)
+   - Package not in Mageia repository (checkout fails)
+   - Source URL 404/unavailable
+
+4. **Edit attempt conditions** (count toward 3-attempt limit):
+   - Patch fails to apply → refresh patch
+   - Unpack directory mismatch → fix `%setup -n`
+   - Compile errors → add patch or fix build flags
+   - Missing files in `%files` → update file list
+   - CMake dependency probes without BuildRequires → add BuildRequires
+   - Fedora patches needed → download and add
+
+5. **Logging**: Record each package's outcome:
+   - ✅ Built successfully
+   - ⏭️ Skipped (build deps only)
+   - ❌ Skipped (source 404)
+   - 🔧 Fixed after N attempts
+   - 💥 Failed after 3 attempts
+
+### Common Fix Patterns
+
+#### Patch Refresh (Attempt 1-3)
+```bash
+# In package directory
+cd BUILD/<package>-<version>
+# Generate diff against original source
+diff -u ../<package>-<version>.orig/file.c file.c > ../../SOURCES/PatchXX-fix.patch
+# Update spec: add PatchXX: line and %patchXX -p1
+```
+
+#### Fix Unpack Directory
+```spec
+# If tarball extracts to 'foo-1.2.3' but spec expects 'foo'
+%setup -n %{name}-%{version}   # Add -n with correct dir name
+```
+
+#### Add Missing BuildRequires
+```spec
+# For pkg-config dependencies
+BuildRequires: pkgconfig(foo)
+# For CMake dependencies
+BuildRequires: cmake(Foo)
+```
+
+#### Fix %files Section
+```spec
+# Use macros, not hardcoded paths
+%{_libdir}/%{name}.so.*
+%{_datadir}/%{name}/
+# Never list .debug files or bare directories
+```
+
+### Commands Reference
+
+| Command | Purpose |
+|---|---|
+| `bm -p SPECS/<pkg>.spec` | Prep only (unpack + patches) |
+| `bm -r SPECS/<pkg>.spec` | Prep only (alias) |
+| `bm SPECS/<pkg>.spec` | Full build |
+| `spectool -g SPECS/<pkg>.spec` | Download sources |
+| `urpmi --buildrequires SPECS/<pkg>.spec` | Install build deps (run as user) |
+| `urpmq --what-provides pkgconfig(foo)` | Find package providing dependency |
+
