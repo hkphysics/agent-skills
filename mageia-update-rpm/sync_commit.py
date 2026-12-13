@@ -35,18 +35,23 @@ DEBUG_MARKERS = ("-debuginfo-", "-debugsource-", "debuginfo", "debugsource")
 # Low-level helpers
 # ---------------------------------------------------------------------------
 
-def run_cmd(cmd: str | list[str], cwd: str | Path | None = None) -> tuple[str, str, int]:
-    """Run a shell command, return (stdout, stderr, returncode)."""
+def run_cmd(cmd: str | list[str], cwd: str | Path | None = None, capture: bool = True) -> tuple[str, str, int]:
+    """Run a shell command, return (stdout, stderr, returncode).
+    
+    If capture=False, output goes directly to the terminal (for interactive commands like urpmi).
+    """
     try:
         result = subprocess.run(
             cmd,
             cwd=cwd,
             shell=isinstance(cmd, str),
-            capture_output=True,
+            capture_output=capture,
             text=True,
             check=False,
         )
-        return result.stdout.strip(), result.stderr.strip(), result.returncode
+        stdout = result.stdout.strip() if capture else ""
+        stderr = result.stderr.strip() if capture else ""
+        return stdout, stderr, result.returncode
     except Exception as exc:
         return "", str(exc), 1
 
@@ -149,10 +154,10 @@ def mgarepo_sync(pkg_dir: str | Path) -> tuple[bool, str]:
 def mgarepo_submit(pkg_dir: str | Path) -> tuple[bool, str]:
     """Run mgarepo submit in the package directory."""
     print("  Running: mgarepo submit", file=sys.stderr)
-    out, err, rc = run_cmd("mgarepo submit", cwd=pkg_dir)
+    out, err, rc = run_cmd("mgarepo submit", cwd=pkg_dir, capture=False)
     if rc != 0:
-        return False, f"mgarepo submit failed (rc={rc}): {err}"
-    return True, out
+        return False, f"mgarepo submit failed (rc={rc})"
+    return True, ""
 
 
 def mgarepo_commit(pkg_dir: str | Path, message: str) -> tuple[bool, str]:
@@ -352,11 +357,12 @@ def handle_missing_rpms(pkg_dir: str | Path, pkg_name: str) -> None:
         return
 
     rpm_args = " ".join(str(r) for r in missing)
-    _, err, rc = run_cmd(f"sudo urpmi {rpm_args}", cwd=pkg_dir)
+    print(f"  Running: sudo urpmi {rpm_args}")
+    _, err, rc = run_cmd(f"sudo urpmi {rpm_args}", cwd=pkg_dir, capture=False)
     if rc == 0:
         print(f"  ✓ Installed all missing RPMs for {pkg_name}")
     else:
-        print(f"  ✗ Failed: {err}")
+        print(f"  ✗ Failed (rc={rc})")
 
 
 def process_package(pkg_name: str, mgarepo_root: str | Path) -> Result:
