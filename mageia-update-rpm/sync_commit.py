@@ -440,7 +440,7 @@ def discover_packages(mgarepo_root: str | Path, only_built: bool = False) -> lis
     ]
     if only_built:
         pkgs = [p for p in pkgs if has_built_rpms(Path(mgarepo_root) / p)]
-    return pkks
+    return pkgs
 
 
 def print_summary(results: list[Result]) -> None:
