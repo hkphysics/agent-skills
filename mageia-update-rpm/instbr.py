@@ -180,14 +180,75 @@ def dedupe(entries: list[str]) -> list[str]:
     return list(seen.values())
 
 
-def is_installed(cap: str) -> bool:
-    """True if a package already provides the requirement *cap*."""
+def dedupe_with_constraints(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Dedupe (capability, constraint) tuples keeping first occurrence."""
+    seen: dict[str, str] = {}
+    result: list[tuple[str, str]] = []
+    for cap, constraint in entries:
+        key = cap.lower()
+        if key not in seen:
+            seen[key] = constraint
+            result.append((cap, constraint))
+    return result
+
+
+def is_installed(cap: str, constraint: str = "") -> bool:
+    """True if a package already provides the requirement *cap* with version constraint.
+    
+    If constraint is provided (e.g., ">= 3.9.1"), also checks version.
+    """
     res = subprocess.run(
         ["rpm", "-q", "--whatprovides", cap],
         capture_output=True,
         text=True,
     )
-    return res.returncode == 0
+    if res.returncode != 0:
+        return False
+    
+    # If no constraint, capability existence is enough
+    if not constraint:
+        return True
+    
+    # Check version constraint
+    # Parse constraint like ">= 3.9.1" or "3.9.1"
+    import re as re_module
+    version_match = re_module.search(r"([<>]=?|=)?\s*([\d][\d.]*[\w]*)", constraint)
+    if not version_match:
+        return True  # No parseable constraint, assume OK
+    
+    op = version_match.group(1) or "="
+    required_version = version_match.group(2)
+    
+    # Get installed version from the provides output
+    # Output is like: python3-asgiref-3.8.1-3.mga10
+    installed_pkg = res.stdout.strip().split("\n")[0]
+    version_match = re_module.search(r"-(\d[\d.]*[\w]*)-", installed_pkg)
+    if not version_match:
+        return False  # Can't parse version, assume not OK
+    
+    installed_version = version_match.group(1)
+    
+    # Compare versions (simplified - just numeric comparison)
+    # This is a simplified check; proper version comparison would use rpm vercmp
+    try:
+        req_parts = [int(x) for x in required_version.split(".") if x.isdigit()]
+        inst_parts = [int(x) for x in installed_version.split(".") if x.isdigit()]
+        
+        # Pad to same length
+        max_len = max(len(req_parts), len(inst_parts))
+        req_parts.extend([0] * (max_len - len(req_parts)))
+        inst_parts.extend([0] * (max_len - len(inst_parts)))
+        
+        if op == ">=" or op == ">":
+            return inst_parts >= req_parts if op == ">=" else inst_parts > req_parts
+        elif op == "<=" or op == "<":
+            return inst_parts <= req_parts if op == "<=" else inst_parts < req_parts
+        elif op == "=":
+            return inst_parts == req_parts
+    except Exception:
+        return False  # Can't compare, assume not OK
+    
+    return False
 
 
 def resolve_package_root(explicit: str | None) -> str:
@@ -215,6 +276,72 @@ def resolve_package_root(explicit: str | None) -> str:
     )
 
 
+def parse_log_for_deps(log_path: str) -> list[tuple[str, str]]:
+    """Parse build log for missing dependencies when SRPM creation fails.
+    
+    Returns list of (capability, version_constraint) tuples.
+    
+    Looks for lines like:
+        python3dist(asgiref) >= 3.9.1 被 python-django-6.1.4-1.mga11.noarch 需要
+        crate(pyo3/default) < 0.29.0~ 被 python-fastbencode-0.3.10-1.mga11.x86_64 需要
+    """
+    deps: list[tuple[str, str]] = []
+    try:
+        with open(log_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                # Match python3dist, crate, pkgconfig patterns with Chinese error text
+                if "依賴關係建置失敗" in line or ("被" in line and "需要" in line):
+                    # Extract the capability tag with version constraint
+                    # Pattern: python3dist(name) >= version or python3dist(name) version
+                    pattern = r"(python3dist|crate|pkgconfig|pkgconfig64)\(([^)]+)\)\s*([<>]=?|=)?\s*([\d][\d.]*[\w]*)?"
+                    matches = re.findall(pattern, line)
+                    for prefix, cap, op, version in matches:
+                        capability = f"{prefix}({cap})"
+                        constraint = f"{op} {version}" if op and version else version or ""
+                        deps.append((capability, constraint))
+    except Exception:
+        pass
+    return dedupe_with_constraints(deps)
+
+
+def read_buildrequires_file(path: str) -> list[tuple[str, str]]:
+    """Read the generated pyproject-buildrequires file.
+    
+    Returns list of (capability, version_constraint) tuples.
+    """
+    from pathlib import Path
+    
+    # Find the BUILD directory
+    build_dir = Path(path) / "BUILD"
+    if not build_dir.exists():
+        return []
+    
+    # Find the buildrequires file (pattern: *-pyproject-buildrequires)
+    buildrequires_files = list(build_dir.glob("*/*-pyproject-buildrequires"))
+    if not buildrequires_files:
+        return []
+    
+    deps: list[tuple[str, str]] = []
+    try:
+        content = buildrequires_files[0].read_text(encoding="utf-8", errors="ignore")
+        for line in content.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # Parse lines like: python3dist(asgiref) >= 3.9.1
+            pattern = r"(python3dist|crate|pkgconfig|pkgconfig64)\(([^)]+)\)\s*([<>]=?|=)?\s*([\d][\d.]*[\w]*)?"
+            match = re.search(pattern, line)
+            if match:
+                prefix, cap, op, version = match.groups()
+                capability = f"{prefix}({cap})"
+                constraint = f"{op} {version}" if op and version else version or ""
+                deps.append((capability, constraint))
+    except Exception:
+        pass
+    
+    return deps
+
+
 def process_one(
     start: str, name: str
 ) -> list[str] | None:
@@ -227,13 +354,15 @@ def process_one(
 
     # Run bm -r to trigger %generate_buildrequires and capture implicit ones.
     env = {**os.environ, "RPMTOPDIR": tempfile.mkdtemp()}
-    subprocess.run(
+    bm_result = subprocess.run(
         ["bm", "-r", "--move-srpm", ".", spec],
         capture_output=True,
         text=True,
         cwd=path,
         env=env,
     )
+    
+    # Try to find the SRPM
     srpm = (
         glob(os.path.join(path, "SRPMS", f"{os.path.splitext(os.path.basename(spec))[0]}-*.src.rpm"))
         or glob(os.path.join(path, "SRPMS", "*buildreqs.nosrc.rpm"))
@@ -241,8 +370,18 @@ def process_one(
         or glob(os.path.join(path, "*buildreqs.nosrc.rpm"))
     )
     srpm = srpm[0] if srpm else None
+    
     implicit: list[str] = []
-    if srpm:
+    implicit_constraints: dict[str, str] = {}  # capability -> version constraint
+    
+    # First, try to read the generated buildrequires file from BUILD directory
+    dep_tuples = read_buildrequires_file(path)
+    if dep_tuples:
+        implicit = [cap for cap, _ in dep_tuples]
+        implicit_constraints = {cap: constraint for cap, constraint in dep_tuples}
+        print(f"  {name}: Found {len(implicit)} implicit dep(s) from BUILD/*-pyproject-buildrequires")
+    elif srpm:
+        # Extract implicit deps from SRPM
         res = subprocess.run(
             ["rpm", "-q", "--requires", "-p", srpm],
             capture_output=True,
@@ -251,6 +390,15 @@ def process_one(
         if res.returncode == 0:
             implicit = convert_implicit(res.stdout)
         subprocess.run(["rm", "-f", srpm], check=False)
+    else:
+        # SRPM not created and no BUILD file - parse the build log for missing deps
+        log_path = os.path.join(path, "SPECS", f"log.{name}")
+        if os.path.exists(log_path):
+            dep_tuples = parse_log_for_deps(log_path)
+            implicit = [cap for cap, _ in dep_tuples]
+            implicit_constraints = {cap: constraint for cap, constraint in dep_tuples}
+            if implicit:
+                print(f"  {name}: Found {len(implicit)} implicit dep(s) from log")
 
     pkg_entries = dedupe(explicit + implicit)
     if not pkg_entries:
@@ -263,7 +411,7 @@ def process_one(
         dep
         for dep in pkg_entries
         if dep not in ("python", "python3")
-        and not is_installed(_normalize_dep(dep))
+        and not is_installed(_normalize_dep(dep), implicit_constraints.get(dep, ""))
     ]
 
     if not unresolved:
